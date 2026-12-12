@@ -1,0 +1,64 @@
+import "dotenv/config";
+import { toNodeHandler } from "better-auth/node";
+import cors from "cors";
+import express from "express";
+import { getAuth } from "./config/auth.js";
+import { connectDB } from "./config/db.js";
+import { errorHandler, notFoundHandler } from "./middleware/errorHandler.js";
+import adminRoutes from "./routes/admin.routes.js";
+import authRoutes from "./routes/auth.routes.js";
+import billingRoutes, { stripeWebhookHandler } from "./routes/billing.routes.js";
+import healthRoutes from "./routes/health.routes.js";
+import menuRoutes from "./routes/menu.routes.js";
+import ordersRoutes from "./routes/orders.routes.js";
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    credentials: true,
+  })
+);
+
+// Stripe webhook must receive raw body before express.json()
+app.post(
+  "/api/billing/webhook",
+  express.raw({ type: "application/json" }),
+  stripeWebhookHandler
+);
+
+// Better Auth handler (mount before express.json() if needed by adapter)
+app.all("/api/auth/*", async (req, res, next) => {
+  try {
+    const auth = getAuth();
+    const handler = toNodeHandler(auth);
+    return handler(req, res);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.use(express.json({ limit: "1mb" }));
+
+app.use("/api/health", healthRoutes);
+app.use("/api/auth", authRoutes);
+app.use("/api/menu", menuRoutes);
+app.use("/api/orders", ordersRoutes);
+app.use("/api/billing", billingRoutes);
+app.use("/api/admin", adminRoutes);
+
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+connectDB()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`PizzaHub server running on http://localhost:${PORT}`);
+    });
+  })
+  .catch((error) => {
+    console.error("Failed to start server:", error);
+    process.exit(1);
+  });
