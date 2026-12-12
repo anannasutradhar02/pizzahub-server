@@ -29,8 +29,13 @@ app.post(
   stripeWebhookHandler
 );
 
-// Better Auth handler (mount before express.json() if needed by adapter)
-app.all("/api/auth/*", async (req, res, next) => {
+app.use(express.json({ limit: "1mb" }));
+
+// Custom JWT + session routes must be mounted before Better Auth catch-all
+app.use("/api/auth", authRoutes);
+
+// Better Auth handler
+app.all("/api/auth/*splat", async (req, res, next) => {
   try {
     const auth = getAuth();
     const handler = toNodeHandler(auth);
@@ -40,10 +45,7 @@ app.all("/api/auth/*", async (req, res, next) => {
   }
 });
 
-app.use(express.json({ limit: "1mb" }));
-
 app.use("/api/health", healthRoutes);
-app.use("/api/auth", authRoutes);
 app.use("/api/menu", menuRoutes);
 app.use("/api/orders", ordersRoutes);
 app.use("/api/billing", billingRoutes);

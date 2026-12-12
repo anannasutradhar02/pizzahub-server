@@ -63,9 +63,9 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
     const doc = {
       customerId: req.user.id,
       customerEmail: req.user.email,
-      vendorId: item.vendorId,
+      vendorId: item.vendorId ?? null,
       itemId: item._id.toString(),
-      itemName: item.itemName,
+      itemName: item.name ?? item.itemName ?? null,
       unitPrice,
       quantity: qty,
       totalAmount,
