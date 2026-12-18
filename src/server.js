@@ -11,6 +11,7 @@ import billingRoutes, { stripeWebhookHandler } from "./routes/billing.routes.js"
 import healthRoutes from "./routes/health.routes.js";
 import menuRoutes from "./routes/menu.routes.js";
 import ordersRoutes from "./routes/orders.routes.js";
+import transactionRoutes from "./routes/transactions.route.js";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -29,13 +30,14 @@ app.post(
   stripeWebhookHandler
 );
 
-app.use(express.json({ limit: "1mb" }));
+// Better Auth handler for all /api/auth/* routes
+app.use("/api/auth", (req, res, next) => {
+  // Let custom JWT endpoints in authRoutes handle their own paths if needed
+  const customPaths = ["/register", "/login", "/session-token", "/me"];
+  if (customPaths.includes(req.path)) {
+    return next();
+  }
 
-// Custom JWT + session routes must be mounted before Better Auth catch-all
-app.use("/api/auth", authRoutes);
-
-// Better Auth handler
-app.all("/api/auth/*splat", async (req, res, next) => {
   try {
     const auth = getAuth();
     const handler = toNodeHandler(auth);
@@ -45,11 +47,18 @@ app.all("/api/auth/*splat", async (req, res, next) => {
   }
 });
 
+app.use(express.json({ limit: "1mb" }));
+
+// Custom JWT + session routes
+app.use("/api/auth", authRoutes);
+
 app.use("/api/health", healthRoutes);
 app.use("/api/menu", menuRoutes);
 app.use("/api/orders", ordersRoutes);
 app.use("/api/billing", billingRoutes);
+app.use("/api/payments", billingRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/transactions", transactionRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

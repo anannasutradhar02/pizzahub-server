@@ -11,7 +11,13 @@ function validateMenuPayload(body, isUpdate = false) {
   const description = body?.description !== undefined ? String(body.description).trim() : "";
   const category = body?.category !== undefined ? String(body.category).trim().toLowerCase() : "";
   const location = body?.location !== undefined ? String(body.location).trim() : "";
-  const imageUrl = body?.imageUrl !== undefined ? String(body.imageUrl).trim() : "";
+  const rawImages = Array.isArray(body?.images)
+    ? body.images.map((img) => String(img || "").trim()).filter(Boolean)
+    : undefined;
+  const imageUrl =
+    body?.imageUrl !== undefined
+      ? String(body.imageUrl).trim()
+      : rawImages?.[0] || "";
   const price = Number(body?.price);
 
   if (!isUpdate || body?.itemName !== undefined) {
@@ -34,8 +40,10 @@ function validateMenuPayload(body, isUpdate = false) {
       ...(body?.description !== undefined && { description }),
       ...(body?.category !== undefined && { category }),
       ...(body?.location !== undefined && { location }),
-      ...(body?.imageUrl !== undefined && { imageUrl }),
+      ...(rawImages !== undefined && { images: rawImages }),
+      ...((body?.imageUrl !== undefined || rawImages !== undefined) && { imageUrl }),
       ...(body?.price !== undefined && { price }),
+      ...(typeof body?.isActive === "boolean" && { isActive: body.isActive }),
     },
   };
 }
@@ -48,7 +56,7 @@ router.get("/", async (req, res, next) => {
     const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit || "12", 10) || 12));
     const skip = (page - 1) * limit;
 
-    const filter = { status: "approved" };
+    const filter = { status: "approved", isActive: { $ne: false } };
     if (req.query.category && req.query.category !== "all") {
       filter.category = String(req.query.category).trim().toLowerCase();
     }
@@ -82,12 +90,19 @@ router.get("/", async (req, res, next) => {
   }
 });
 
-// Vendor: own items
-router.get("/vendor/mine", verifyJWT, requireRole("vendor", "admin"), async (req, res, next) => {
+// Vendor: own items (/my and /vendor/mine both supported)
+async function getVendorMenuItems(req, res, next) {
   try {
+    const userId = String(req.user?.id || req.user?._id || "");
+    const userEmail = String(req.user?.email || "").toLowerCase();
+
+    const query = userEmail
+      ? { $or: [{ vendorId: userId }, { vendorEmail: userEmail }] }
+      : { vendorId: userId };
+
     const items = await getDB()
       .collection("menuItems")
-      .find({ vendorId: req.user.id })
+      .find(query)
       .sort({ createdAt: -1 })
       .toArray();
 
@@ -95,7 +110,10 @@ router.get("/vendor/mine", verifyJWT, requireRole("vendor", "admin"), async (req
   } catch (error) {
     next(error);
   }
-});
+}
+
+router.get("/my", verifyJWT, requireRole("vendor", "admin"), getVendorMenuItems);
+router.get("/vendor/mine", verifyJWT, requireRole("vendor", "admin"), getVendorMenuItems);
 
 // Public: single item
 router.get("/:id", async (req, res, next) => {
@@ -128,16 +146,22 @@ router.post("/", verifyJWT, requireRole("vendor", "admin"), async (req, res, nex
 
     const doc = {
       ...clean,
-      vendorId: req.user.id,
-      vendorEmail: req.user.email,
+      images: clean.images || (clean.imageUrl ? [clean.imageUrl] : []),
+      vendorId: String(req.user.id || req.user._id),
+      vendorEmail: String(req.user.email || "").toLowerCase(),
       status: "pending",
+      isActive: true,
       isFeatured: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
 
     const result = await getDB().collection("menuItems").insertOne(doc);
-    res.status(201).json({ ok: true, id: result.insertedId, item: { _id: result.insertedId, ...doc } });
+    res.status(201).json({
+      ok: true,
+      id: result.insertedId,
+      item: { _id: result.insertedId, ...doc },
+    });
   } catch (error) {
     next(error);
   }
@@ -156,7 +180,14 @@ router.patch("/:id", verifyJWT, requireRole("vendor", "admin"), async (req, res,
       return res.status(404).json({ ok: false, message: "Menu item not found" });
     }
 
-    if (req.user.role !== "admin" && existing.vendorId !== req.user.id) {
+    const userId = String(req.user.id || req.user._id);
+    const isOwner =
+      existing.vendorId === userId ||
+      (req.user.email &&
+        String(existing.vendorEmail || "").toLowerCase() ===
+          String(req.user.email).toLowerCase());
+
+    if (req.user.role !== "admin" && !isOwner) {
       return res.status(403).json({ ok: false, message: "Forbidden: not your menu item" });
     }
 
@@ -165,9 +196,12 @@ router.patch("/:id", verifyJWT, requireRole("vendor", "admin"), async (req, res,
       return res.status(400).json({ ok: false, message: errors.join(", ") });
     }
 
+    const onlyToggleActive =
+      Object.keys(clean).length === 1 && typeof clean.isActive === "boolean";
+
     const updateDoc = {
       ...clean,
-      ...(req.user.role !== "admin" && { status: "pending" }),
+      ...(req.user.role !== "admin" && !onlyToggleActive && { status: "pending" }),
       updatedAt: new Date(),
     };
 
@@ -193,7 +227,14 @@ router.delete("/:id", verifyJWT, requireRole("vendor", "admin"), async (req, res
       return res.status(404).json({ ok: false, message: "Menu item not found" });
     }
 
-    if (req.user.role !== "admin" && existing.vendorId !== req.user.id) {
+    const userId = String(req.user.id || req.user._id);
+    const isOwner =
+      existing.vendorId === userId ||
+      (req.user.email &&
+        String(existing.vendorEmail || "").toLowerCase() ===
+          String(req.user.email).toLowerCase());
+
+    if (req.user.role !== "admin" && !isOwner) {
       return res.status(403).json({ ok: false, message: "Forbidden: not your menu item" });
     }
 

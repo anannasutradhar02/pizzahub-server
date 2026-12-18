@@ -8,7 +8,7 @@ const router = Router();
 const ALLOWED_TRANSITIONS = {
   pending: ["confirmed", "cancelled"],
   confirmed: ["preparing", "cancelled"],
-  preparing: ["out_for_delivery", "cancelled"],
+  preparing: ["out_for_delivery", "delivered", "cancelled"],
   out_for_delivery: ["delivered"],
   delivered: [],
   cancelled: [],
@@ -42,9 +42,12 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
       return res.status(404).json({ ok: false, message: "Menu item is not available for ordering" });
     }
 
+    const userId = String(req.user?.id || req.user?._id || "");
+    const userEmail = String(req.user?.email || "").toLowerCase();
     const normalizedDate = String(deliveryDate).trim();
+
     const existingOrder = await db.collection("orders").findOne({
-      customerId: req.user.id,
+      customerId: userId,
       itemId: item._id.toString(),
       deliveryDate: normalizedDate,
       status: { $nin: ["cancelled"] },
@@ -61,9 +64,10 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
     const totalAmount = unitPrice * qty;
 
     const doc = {
-      customerId: req.user.id,
-      customerEmail: req.user.email,
-      vendorId: item.vendorId ?? null,
+      customerId: userId,
+      customerEmail: userEmail,
+      vendorId: item.vendorId ? String(item.vendorId) : null,
+      vendorEmail: item.vendorEmail ? String(item.vendorEmail).toLowerCase() : null,
       itemId: item._id.toString(),
       itemName: item.name ?? item.itemName ?? null,
       unitPrice,
@@ -88,25 +92,16 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
   }
 });
 
-// Customer: own orders
-router.get("/mine", verifyJWT, requireRole("customer"), async (req, res, next) => {
+// Customer: own orders (/my and /mine both supported)
+async function getCustomerOrders(req, res, next) {
   try {
-    const orders = await getDB()
-      .collection("orders")
-      .find({ customerId: req.user.id })
-      .sort({ createdAt: -1 })
-      .toArray();
+    const userId = String(req.user?.id || req.user?._id || "");
+    const userEmail = String(req.user?.email || "").toLowerCase();
 
-    res.status(200).json({ ok: true, orders });
-  } catch (error) {
-    next(error);
-  }
-});
+    const filter = userEmail
+      ? { $or: [{ customerId: userId }, { customerEmail: userEmail }] }
+      : { customerId: userId };
 
-// Vendor: orders for own menu items
-router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res, next) => {
-  try {
-    const filter = req.user.role === "admin" ? {} : { vendorId: req.user.id };
     const orders = await getDB()
       .collection("orders")
       .find(filter)
@@ -117,10 +112,56 @@ router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res
   } catch (error) {
     next(error);
   }
+}
+
+router.get("/my", verifyJWT, requireRole("customer", "admin"), getCustomerOrders);
+router.get("/mine", verifyJWT, requireRole("customer", "admin"), getCustomerOrders);
+
+// Vendor: orders for own menu items
+router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res, next) => {
+  try {
+    const db = getDB();
+    const userId = String(req.user?.id || req.user?._id || "");
+    const userEmail = String(req.user?.email || "").toLowerCase();
+
+    if (req.user.role === "admin") {
+      const orders = await db.collection("orders").find({}).sort({ createdAt: -1 }).toArray();
+      return res.status(200).json({ ok: true, orders });
+    }
+
+    const myMenu = await db
+      .collection("menuItems")
+      .find({
+        $or: [
+          { vendorId: userId },
+          ...(userEmail ? [{ vendorEmail: userEmail }] : []),
+        ],
+      })
+      .project({ _id: 1 })
+      .toArray();
+
+    const myItemIds = myMenu.map((m) => m._id.toString());
+
+    const orders = await db
+      .collection("orders")
+      .find({
+        $or: [
+          { vendorId: userId },
+          ...(userEmail ? [{ vendorEmail: userEmail }] : []),
+          ...(myItemIds.length ? [{ itemId: { $in: myItemIds } }] : []),
+        ],
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).json({ ok: true, orders });
+  } catch (error) {
+    next(error);
+  }
 });
 
-// Customer (cancel own pending) or Vendor/Admin (advance status)
-router.patch("/:id/status", verifyJWT, async (req, res, next) => {
+// Shared handler for both PATCH /:id and PATCH /:id/status
+async function updateOrderStatus(req, res, next) {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ ok: false, message: "Invalid order ID" });
@@ -137,8 +178,16 @@ router.patch("/:id/status", verifyJWT, async (req, res, next) => {
       return res.status(404).json({ ok: false, message: "Order not found" });
     }
 
-    const isOwnerCustomer = req.user.role === "customer" && order.customerId === req.user.id;
-    const isOwnerVendor = req.user.role === "vendor" && order.vendorId === req.user.id;
+    const userId = String(req.user?.id || req.user?._id || "");
+    const userEmail = String(req.user?.email || "").toLowerCase();
+    const isOwnerCustomer =
+      req.user.role === "customer" &&
+      (String(order.customerId) === userId ||
+        (userEmail && String(order.customerEmail || "").toLowerCase() === userEmail));
+    const isOwnerVendor =
+      req.user.role === "vendor" &&
+      (String(order.vendorId) === userId ||
+        (userEmail && String(order.vendorEmail || "").toLowerCase() === userEmail));
     const isAdmin = req.user.role === "admin";
 
     if (!isOwnerCustomer && !isOwnerVendor && !isAdmin) {
@@ -167,6 +216,9 @@ router.patch("/:id/status", verifyJWT, async (req, res, next) => {
   } catch (error) {
     next(error);
   }
-});
+}
+
+router.patch("/:id", verifyJWT, updateOrderStatus);
+router.patch("/:id/status", verifyJWT, updateOrderStatus);
 
 export default router;

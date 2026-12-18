@@ -28,7 +28,7 @@ export function getAuth() {
         role: {
           type: "string",
           defaultValue: "customer",
-          input: false,
+          input: true,
         },
         subscriptionTier: {
           type: "string",
