@@ -22,22 +22,37 @@ export async function connectDB() {
   return db;
 }
 
+async function createIndexesSafely(collection, indexSpecs) {
+  try {
+    await collection.createIndexes(indexSpecs);
+  } catch (err) {
+    if (err?.code === 86 || err?.codeName === "IndexKeySpecsConflict") {
+      console.warn(
+        `Index spec conflict skipped for "${collection.collectionName}": ${err.message}`
+      );
+      return;
+    }
+    throw err;
+  }
+}
+
 async function ensureIndexes(database) {
-  await database.collection("menuItems").createIndexes([
+  await createIndexesSafely(database.collection("menuItems"), [
     { key: { vendorId: 1, status: 1 } },
     { key: { status: 1, category: 1, location: 1, price: 1 } },
     { key: { itemName: "text", description: "text" } },
   ]);
 
-  await database.collection("orders").createIndexes([
+  await createIndexesSafely(database.collection("orders"), [
     { key: { customerId: 1, createdAt: -1 } },
     { key: { vendorId: 1, status: 1 } },
     { key: { itemId: 1, deliveryDate: 1 } },
   ]);
 
-  await database.collection("transactions").createIndexes([
+  await createIndexesSafely(database.collection("transactions"), [
     { key: { vendorId: 1, createdAt: -1 } },
     { key: { stripeSessionId: 1 }, unique: true, sparse: true },
+    { key: { sessionId: 1 }, sparse: true },
   ]);
 }
 

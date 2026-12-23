@@ -4,6 +4,41 @@ import { getDB } from "../config/db.js";
 import { requireRole, verifyJWT } from "../middleware/auth.middleware.js";
 
 const router = Router();
+const FREE_PLAN_ACTIVE_LIMIT = 3;
+
+function buildVendorFilters(user) {
+  const filters = [];
+  const id = String(user?.id || user?._id || "").trim();
+  const email = String(user?.email || "").trim().toLowerCase();
+
+  if (id && ObjectId.isValid(id)) {
+    filters.push({ _id: new ObjectId(id) });
+  }
+  if (id) {
+    filters.push({ id });
+  }
+  if (email) {
+    filters.push({ email });
+  }
+  return filters;
+}
+
+async function getVendorSubscriptionInfo(db, user) {
+  const filters = buildVendorFilters(user);
+  const vendor =
+    filters.length > 0
+      ? await db.collection("users").findOne({ $or: filters })
+      : null;
+
+  const plan = String(vendor?.subscriptionPlan || "free").toLowerCase();
+  const expiresAt = vendor?.subscriptionExpiresAt
+    ? new Date(vendor.subscriptionExpiresAt)
+    : null;
+  const notExpired = !expiresAt || Number.isNaN(expiresAt.getTime()) || expiresAt > new Date();
+  const isPremium = plan === "premium" && notExpired;
+
+  return { vendor, isPremium, plan: isPremium ? "premium" : "free" };
+}
 
 function validateMenuPayload(body, isUpdate = false) {
   const errors = [];
@@ -72,7 +107,11 @@ router.get("/", async (req, res, next) => {
       price_desc: { price: -1 },
       newest: { createdAt: -1 },
     };
-    const sort = sortMap[req.query.sort] || { isFeatured: -1, createdAt: -1 };
+    const sort = sortMap[req.query.sort] || {
+      isFeatured: -1,
+      isVendorPremium: -1,
+      createdAt: -1,
+    };
 
     const collection = db.collection("menuItems");
     const [items, total] = await Promise.all([
@@ -136,7 +175,7 @@ router.get("/:id", async (req, res, next) => {
   }
 });
 
-// Vendor: create menu item (forced pending status)
+// Vendor: create menu item (forced pending status + Free plan 3-item limit)
 router.post("/", verifyJWT, requireRole("vendor", "admin"), async (req, res, next) => {
   try {
     const { errors, clean } = validateMenuPayload(req.body, false);
@@ -144,19 +183,50 @@ router.post("/", verifyJWT, requireRole("vendor", "admin"), async (req, res, nex
       return res.status(400).json({ ok: false, message: errors.join(", ") });
     }
 
+    const db = getDB();
+    const userId = String(req.user.id || req.user._id);
+    const userEmail = String(req.user.email || "").toLowerCase();
+
+    let isPremium = true;
+    if (req.user.role !== "admin") {
+      const subInfo = await getVendorSubscriptionInfo(db, req.user);
+      isPremium = subInfo.isPremium;
+
+      if (!isPremium) {
+        const ownerFilter = userEmail
+          ? { $or: [{ vendorId: userId }, { vendorEmail: userEmail }] }
+          : { vendorId: userId };
+
+        const activeCount = await db.collection("menuItems").countDocuments({
+          ...ownerFilter,
+          isActive: { $ne: false },
+          status: { $in: ["pending", "approved"] },
+        });
+
+        if (activeCount >= FREE_PLAN_ACTIVE_LIMIT) {
+          return res.status(403).json({
+            ok: false,
+            code: "PLAN_LIMIT_REACHED",
+            message: `Free plan allows up to ${FREE_PLAN_ACTIVE_LIMIT} active menu items. Upgrade to Premium for unlimited items.`,
+          });
+        }
+      }
+    }
+
     const doc = {
       ...clean,
       images: clean.images || (clean.imageUrl ? [clean.imageUrl] : []),
-      vendorId: String(req.user.id || req.user._id),
-      vendorEmail: String(req.user.email || "").toLowerCase(),
+      vendorId: userId,
+      vendorEmail: userEmail,
       status: "pending",
       isActive: true,
-      isFeatured: false,
+      isFeatured: isPremium,
+      isVendorPremium: isPremium,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
 
-    const result = await getDB().collection("menuItems").insertOne(doc);
+    const result = await db.collection("menuItems").insertOne(doc);
     res.status(201).json({
       ok: true,
       id: result.insertedId,
@@ -174,7 +244,8 @@ router.patch("/:id", verifyJWT, requireRole("vendor", "admin"), async (req, res,
       return res.status(400).json({ ok: false, message: "Invalid item ID" });
     }
 
-    const collection = getDB().collection("menuItems");
+    const db = getDB();
+    const collection = db.collection("menuItems");
     const existing = await collection.findOne({ _id: new ObjectId(req.params.id) });
     if (!existing) {
       return res.status(404).json({ ok: false, message: "Menu item not found" });
@@ -196,12 +267,49 @@ router.patch("/:id", verifyJWT, requireRole("vendor", "admin"), async (req, res,
       return res.status(400).json({ ok: false, message: errors.join(", ") });
     }
 
+    let isPremium = true;
+    if (req.user.role !== "admin") {
+      const subInfo = await getVendorSubscriptionInfo(db, req.user);
+      isPremium = subInfo.isPremium;
+
+      const becomingActive = existing.isActive === false && clean.isActive === true;
+      if (!isPremium && becomingActive) {
+        const ownerFilter = req.user.email
+          ? {
+              $or: [
+                { vendorId: userId },
+                { vendorEmail: String(req.user.email).toLowerCase() },
+              ],
+            }
+          : { vendorId: userId };
+
+        const activeCount = await collection.countDocuments({
+          ...ownerFilter,
+          _id: { $ne: existing._id },
+          isActive: { $ne: false },
+          status: { $in: ["pending", "approved"] },
+        });
+
+        if (activeCount >= FREE_PLAN_ACTIVE_LIMIT) {
+          return res.status(403).json({
+            ok: false,
+            code: "PLAN_LIMIT_REACHED",
+            message: `Free plan allows up to ${FREE_PLAN_ACTIVE_LIMIT} active menu items. Upgrade to Premium to activate more items.`,
+          });
+        }
+      }
+    }
+
     const onlyToggleActive =
       Object.keys(clean).length === 1 && typeof clean.isActive === "boolean";
 
     const updateDoc = {
       ...clean,
       ...(req.user.role !== "admin" && !onlyToggleActive && { status: "pending" }),
+      ...(req.user.role !== "admin" && {
+        isVendorPremium: isPremium,
+        isFeatured: isPremium,
+      }),
       updatedAt: new Date(),
     };
 

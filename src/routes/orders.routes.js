@@ -6,29 +6,70 @@ import { requireRole, verifyJWT } from "../middleware/auth.middleware.js";
 const router = Router();
 
 const ALLOWED_TRANSITIONS = {
-  pending: ["confirmed", "cancelled"],
-  confirmed: ["preparing", "cancelled"],
-  preparing: ["out_for_delivery", "delivered", "cancelled"],
+  pending: ["accepted", "confirmed", "rejected", "cancelled"],
+  accepted: ["preparing", "out_for_delivery", "delivered"],
+  confirmed: ["preparing", "out_for_delivery", "delivered"],
+  preparing: ["out_for_delivery", "delivered"],
   out_for_delivery: ["delivered"],
   delivered: [],
+  rejected: [],
   cancelled: [],
 };
 
-// Customer: place order (server computes price, forces pending status)
-router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
-  try {
-    const { itemId, quantity, deliveryDate, deliveryAddress, notes } = req.body || {};
+const SIZE_MULTIPLIERS = {
+  small: 0.85,
+  medium: 1,
+  large: 1.3,
+};
 
-    if (!itemId || !ObjectId.isValid(itemId)) {
+function normalizeSize(rawSize) {
+  const normalized = String(rawSize || "medium").trim().toLowerCase();
+  return SIZE_MULTIPLIERS[normalized] ? normalized : "medium";
+}
+
+function resolveItemPriceBySize(item, rawSize) {
+  const size = normalizeSize(rawSize);
+  const basePrice = Number(item?.price);
+  if (!Number.isFinite(basePrice) || basePrice <= 0) {
+    return { size, unitPrice: NaN };
+  }
+
+  const customMap = item?.sizePrices || item?.sizes || {};
+  const rawCustom = customMap?.[size];
+  const customPrice = Number(rawCustom);
+
+  if (Number.isFinite(customPrice) && customPrice > 0) {
+    return { size, unitPrice: Number(customPrice.toFixed(2)) };
+  }
+
+  return {
+    size,
+    unitPrice: Number((basePrice * SIZE_MULTIPLIERS[size]).toFixed(2)),
+  };
+}
+
+router.post("/", verifyJWT, requireRole("customer", "admin"), async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const rawItemId = body.itemId || body.menuItemId || body.pizzaId || body.id;
+    const { quantity, deliveryDate, deliveryAddress, address, notes, size: rawSize } = body;
+
+    if (!rawItemId || !ObjectId.isValid(String(rawItemId))) {
       return res.status(400).json({ ok: false, message: "Valid itemId is required" });
     }
 
-    const qty = Number(quantity);
+    const qty = Number(quantity ?? 1);
     if (!Number.isInteger(qty) || qty < 1 || qty > 50) {
-      return res.status(400).json({ ok: false, message: "quantity must be an integer between 1 and 50" });
+      return res.status(400).json({
+        ok: false,
+        message: "quantity must be an integer between 1 and 50",
+      });
     }
 
-    if (!deliveryDate || !deliveryAddress || !String(deliveryAddress).trim()) {
+    const resolvedAddress = String(deliveryAddress ?? address ?? "").trim();
+    const resolvedDate = String(deliveryDate || "").trim();
+
+    if (!resolvedDate || !resolvedAddress) {
       return res.status(400).json({
         ok: false,
         message: "deliveryDate and deliveryAddress are required",
@@ -36,32 +77,52 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
     }
 
     const db = getDB();
-    const item = await db.collection("menuItems").findOne({ _id: new ObjectId(itemId) });
+    const item = await db
+      .collection("menuItems")
+      .findOne({ _id: new ObjectId(String(rawItemId)) });
 
-    if (!item || item.status !== "approved") {
-      return res.status(404).json({ ok: false, message: "Menu item is not available for ordering" });
+    if (!item) {
+      return res.status(404).json({ ok: false, message: "Menu item not found" });
+    }
+
+    if (item.status && item.status !== "approved") {
+      return res.status(400).json({
+        ok: false,
+        message: `Menu item is not available for ordering (status: ${item.status})`,
+      });
+    }
+
+    if (item.isActive === false) {
+      return res.status(400).json({
+        ok: false,
+        message: "Menu item is currently inactive",
+      });
+    }
+
+    const { size, unitPrice } = resolveItemPriceBySize(item, rawSize);
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      return res.status(400).json({ ok: false, message: "Invalid item price on server" });
     }
 
     const userId = String(req.user?.id || req.user?._id || "");
     const userEmail = String(req.user?.email || "").toLowerCase();
-    const normalizedDate = String(deliveryDate).trim();
 
     const existingOrder = await db.collection("orders").findOne({
       customerId: userId,
       itemId: item._id.toString(),
-      deliveryDate: normalizedDate,
-      status: { $nin: ["cancelled"] },
+      size,
+      deliveryDate: resolvedDate,
+      status: { $nin: ["cancelled", "rejected"] },
     });
 
     if (existingOrder) {
       return res.status(409).json({
         ok: false,
-        message: "You already have an active order for this item on this delivery date",
+        message: `You already have an active ${size} order for this item on this delivery date`,
       });
     }
 
-    const unitPrice = Number(item.price);
-    const totalAmount = unitPrice * qty;
+    const totalAmount = Number((unitPrice * qty).toFixed(2));
 
     const doc = {
       customerId: userId,
@@ -70,11 +131,12 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
       vendorEmail: item.vendorEmail ? String(item.vendorEmail).toLowerCase() : null,
       itemId: item._id.toString(),
       itemName: item.name ?? item.itemName ?? null,
+      size,
       unitPrice,
       quantity: qty,
       totalAmount,
-      deliveryDate: normalizedDate,
-      deliveryAddress: String(deliveryAddress).trim(),
+      deliveryDate: resolvedDate,
+      deliveryAddress: resolvedAddress,
       notes: notes ? String(notes).trim() : "",
       status: "pending",
       createdAt: new Date(),
@@ -82,7 +144,7 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
     };
 
     const result = await db.collection("orders").insertOne(doc);
-    res.status(201).json({
+    return res.status(201).json({
       ok: true,
       id: result.insertedId,
       order: { _id: result.insertedId, ...doc },
@@ -92,7 +154,6 @@ router.post("/", verifyJWT, requireRole("customer"), async (req, res, next) => {
   }
 });
 
-// Customer: own orders (/my and /mine both supported)
 async function getCustomerOrders(req, res, next) {
   try {
     const userId = String(req.user?.id || req.user?._id || "");
@@ -108,7 +169,7 @@ async function getCustomerOrders(req, res, next) {
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.status(200).json({ ok: true, orders });
+    return res.status(200).json({ ok: true, orders });
   } catch (error) {
     next(error);
   }
@@ -117,14 +178,13 @@ async function getCustomerOrders(req, res, next) {
 router.get("/my", verifyJWT, requireRole("customer", "admin"), getCustomerOrders);
 router.get("/mine", verifyJWT, requireRole("customer", "admin"), getCustomerOrders);
 
-// Vendor: orders for own menu items
 router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res, next) => {
   try {
     const db = getDB();
     const userId = String(req.user?.id || req.user?._id || "");
     const userEmail = String(req.user?.email || "").toLowerCase();
 
-    if (req.user.role === "admin") {
+    if (String(req.user.role || "").toLowerCase() === "admin") {
       const orders = await db.collection("orders").find({}).sort({ createdAt: -1 }).toArray();
       return res.status(200).json({ ok: true, orders });
     }
@@ -154,20 +214,19 @@ router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res
       .sort({ createdAt: -1 })
       .toArray();
 
-    res.status(200).json({ ok: true, orders });
+    return res.status(200).json({ ok: true, orders });
   } catch (error) {
     next(error);
   }
 });
 
-// Shared handler for both PATCH /:id and PATCH /:id/status
 async function updateOrderStatus(req, res, next) {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ ok: false, message: "Invalid order ID" });
     }
 
-    const nextStatus = String(req.body?.status || "").trim();
+    const nextStatus = String(req.body?.status || "").trim().toLowerCase();
     if (!nextStatus) {
       return res.status(400).json({ ok: false, message: "status is required" });
     }
@@ -180,22 +239,36 @@ async function updateOrderStatus(req, res, next) {
 
     const userId = String(req.user?.id || req.user?._id || "");
     const userEmail = String(req.user?.email || "").toLowerCase();
+    const role = String(req.user?.role || "").toLowerCase();
+
     const isOwnerCustomer =
-      req.user.role === "customer" &&
+      role === "customer" &&
       (String(order.customerId) === userId ||
         (userEmail && String(order.customerEmail || "").toLowerCase() === userEmail));
     const isOwnerVendor =
-      req.user.role === "vendor" &&
+      role === "vendor" &&
       (String(order.vendorId) === userId ||
         (userEmail && String(order.vendorEmail || "").toLowerCase() === userEmail));
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = role === "admin";
 
     if (!isOwnerCustomer && !isOwnerVendor && !isAdmin) {
       return res.status(403).json({ ok: false, message: "Forbidden: cannot update this order" });
     }
 
-    if (isOwnerCustomer && nextStatus !== "cancelled") {
-      return res.status(403).json({ ok: false, message: "Customers can only cancel orders" });
+    if (isOwnerCustomer) {
+      if (order.status !== "pending" || nextStatus !== "cancelled") {
+        return res.status(403).json({
+          ok: false,
+          message: "Customers can only cancel pending orders",
+        });
+      }
+    }
+
+    if (isOwnerVendor && order.status !== "pending" && ["accepted", "confirmed", "rejected"].includes(nextStatus)) {
+      return res.status(400).json({
+        ok: false,
+        message: "Order decision has already been recorded",
+      });
     }
 
     const allowed = ALLOWED_TRANSITIONS[order.status] || [];
@@ -212,7 +285,7 @@ async function updateOrderStatus(req, res, next) {
     );
 
     const updated = await ordersCol.findOne({ _id: order._id });
-    res.status(200).json({ ok: true, order: updated });
+    return res.status(200).json({ ok: true, order: updated });
   } catch (error) {
     next(error);
   }

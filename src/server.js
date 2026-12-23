@@ -12,16 +12,33 @@ import healthRoutes from "./routes/health.routes.js";
 import menuRoutes from "./routes/menu.routes.js";
 import ordersRoutes from "./routes/orders.routes.js";
 import transactionRoutes from "./routes/transactions.route.js";
+import vendorRoutes from "./routes/vendor.routes.js";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(
-  cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
-    credentials: true,
-  })
+const allowedOrigins = new Set(
+  [
+    process.env.CLIENT_URL,
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+  ].filter(Boolean)
 );
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS blocked for origin: ${origin}`));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "x-access-token"],
+};
+
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 
 // Stripe webhook must receive raw body before express.json()
 app.post(
@@ -32,7 +49,6 @@ app.post(
 
 // Better Auth handler for all /api/auth/* routes
 app.use("/api/auth", (req, res, next) => {
-  // Let custom JWT endpoints in authRoutes handle their own paths if needed
   const customPaths = ["/register", "/login", "/session-token", "/me"];
   if (customPaths.includes(req.path)) {
     return next();
@@ -55,6 +71,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/health", healthRoutes);
 app.use("/api/menu", menuRoutes);
 app.use("/api/orders", ordersRoutes);
+app.use("/api/vendor", vendorRoutes);
 app.use("/api/billing", billingRoutes);
 app.use("/api/payments", billingRoutes);
 app.use("/api/admin", adminRoutes);
