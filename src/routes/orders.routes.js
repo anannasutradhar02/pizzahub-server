@@ -48,6 +48,10 @@ function resolveItemPriceBySize(item, rawSize) {
   };
 }
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 router.post("/", verifyJWT, requireRole("customer", "admin"), async (req, res, next) => {
   try {
     const body = req.body || {};
@@ -85,7 +89,7 @@ router.post("/", verifyJWT, requireRole("customer", "admin"), async (req, res, n
       return res.status(404).json({ ok: false, message: "Menu item not found" });
     }
 
-    if (item.status && item.status !== "approved") {
+    if (item.status && String(item.status).toLowerCase() !== "approved") {
       return res.status(400).json({
         ok: false,
         message: `Menu item is not available for ordering (status: ${item.status})`,
@@ -105,30 +109,22 @@ router.post("/", verifyJWT, requireRole("customer", "admin"), async (req, res, n
     }
 
     const userId = String(req.user?.id || req.user?._id || "");
-    const userEmail = String(req.user?.email || "").toLowerCase();
-
-    const existingOrder = await db.collection("orders").findOne({
-      customerId: userId,
-      itemId: item._id.toString(),
-      size,
-      deliveryDate: resolvedDate,
-      status: { $nin: ["cancelled", "rejected"] },
-    });
-
-    if (existingOrder) {
-      return res.status(409).json({
-        ok: false,
-        message: `You already have an active ${size} order for this item on this delivery date`,
-      });
-    }
+    const userEmail = String(req.user?.email || "").trim().toLowerCase();
 
     const totalAmount = Number((unitPrice * qty).toFixed(2));
+    const rawVendorId =
+      item.vendorId || item.vendor_id || item.ownerId || item.createdBy || null;
+    const rawVendorEmail =
+      item.vendorEmail || item.vendor_email || item.email || null;
+    const vendorEmail = rawVendorEmail
+      ? String(rawVendorEmail).trim().toLowerCase()
+      : null;
 
     const doc = {
       customerId: userId,
       customerEmail: userEmail,
-      vendorId: item.vendorId ? String(item.vendorId) : null,
-      vendorEmail: item.vendorEmail ? String(item.vendorEmail).toLowerCase() : null,
+      vendorId: rawVendorId ? String(rawVendorId) : null,
+      vendorEmail,
       itemId: item._id.toString(),
       itemName: item.name ?? item.itemName ?? null,
       size,
@@ -157,10 +153,13 @@ router.post("/", verifyJWT, requireRole("customer", "admin"), async (req, res, n
 async function getCustomerOrders(req, res, next) {
   try {
     const userId = String(req.user?.id || req.user?._id || "");
-    const userEmail = String(req.user?.email || "").toLowerCase();
+    const userEmail = String(req.user?.email || "").trim().toLowerCase();
 
-    const filter = userEmail
-      ? { $or: [{ customerId: userId }, { customerEmail: userEmail }] }
+    const emailRegex = userEmail
+      ? new RegExp(`^${escapeRegex(userEmail)}$`, "i")
+      : null;
+    const filter = emailRegex
+      ? { $or: [{ customerId: userId }, { customerEmail: emailRegex }] }
       : { customerId: userId };
 
     const orders = await getDB()
@@ -182,35 +181,53 @@ router.get("/vendor", verifyJWT, requireRole("vendor", "admin"), async (req, res
   try {
     const db = getDB();
     const userId = String(req.user?.id || req.user?._id || "");
-    const userEmail = String(req.user?.email || "").toLowerCase();
+    const userEmail = String(req.user?.email || "").trim().toLowerCase();
 
     if (String(req.user.role || "").toLowerCase() === "admin") {
-      const orders = await db.collection("orders").find({}).sort({ createdAt: -1 }).toArray();
+      const orders = await db
+        .collection("orders")
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
       return res.status(200).json({ ok: true, orders });
+    }
+
+    const emailRegex = userEmail
+      ? new RegExp(`^${escapeRegex(userEmail)}$`, "i")
+      : null;
+    const menuFilters = [
+      { vendorId: userId },
+      { vendor_id: userId },
+      { ownerId: userId },
+    ];
+    if (emailRegex) {
+      menuFilters.push(
+        { vendorEmail: emailRegex },
+        { vendor_email: emailRegex },
+        { email: emailRegex }
+      );
     }
 
     const myMenu = await db
       .collection("menuItems")
-      .find({
-        $or: [
-          { vendorId: userId },
-          ...(userEmail ? [{ vendorEmail: userEmail }] : []),
-        ],
-      })
+      .find({ $or: menuFilters })
       .project({ _id: 1 })
       .toArray();
 
     const myItemIds = myMenu.map((m) => m._id.toString());
 
+    const orderFilters = [
+      { vendorId: userId },
+      { vendor_id: userId },
+      ...(emailRegex
+        ? [{ vendorEmail: emailRegex }, { vendor_email: emailRegex }]
+        : []),
+      ...(myItemIds.length ? [{ itemId: { $in: myItemIds } }] : []),
+    ];
+
     const orders = await db
       .collection("orders")
-      .find({
-        $or: [
-          { vendorId: userId },
-          ...(userEmail ? [{ vendorEmail: userEmail }] : []),
-          ...(myItemIds.length ? [{ itemId: { $in: myItemIds } }] : []),
-        ],
-      })
+      .find({ $or: orderFilters })
       .sort({ createdAt: -1 })
       .toArray();
 
@@ -238,21 +255,28 @@ async function updateOrderStatus(req, res, next) {
     }
 
     const userId = String(req.user?.id || req.user?._id || "");
-    const userEmail = String(req.user?.email || "").toLowerCase();
+    const userEmail = String(req.user?.email || "").trim().toLowerCase();
     const role = String(req.user?.role || "").toLowerCase();
+
+    const orderCustomerEmail = String(order.customerEmail || "").trim().toLowerCase();
+    const orderVendorEmail = String(order.vendorEmail || order.vendor_email || "")
+      .trim()
+      .toLowerCase();
+    const orderVendorId = String(order.vendorId || order.vendor_id || "");
 
     const isOwnerCustomer =
       role === "customer" &&
       (String(order.customerId) === userId ||
-        (userEmail && String(order.customerEmail || "").toLowerCase() === userEmail));
+        (userEmail && orderCustomerEmail === userEmail));
     const isOwnerVendor =
       role === "vendor" &&
-      (String(order.vendorId) === userId ||
-        (userEmail && String(order.vendorEmail || "").toLowerCase() === userEmail));
+      (orderVendorId === userId || (userEmail && orderVendorEmail === userEmail));
     const isAdmin = role === "admin";
 
     if (!isOwnerCustomer && !isOwnerVendor && !isAdmin) {
-      return res.status(403).json({ ok: false, message: "Forbidden: cannot update this order" });
+      return res
+        .status(403)
+        .json({ ok: false, message: "Forbidden: cannot update this order" });
     }
 
     if (isOwnerCustomer) {
@@ -264,7 +288,11 @@ async function updateOrderStatus(req, res, next) {
       }
     }
 
-    if (isOwnerVendor && order.status !== "pending" && ["accepted", "confirmed", "rejected"].includes(nextStatus)) {
+    if (
+      isOwnerVendor &&
+      order.status !== "pending" &&
+      ["accepted", "confirmed", "rejected"].includes(nextStatus)
+    ) {
       return res.status(400).json({
         ok: false,
         message: "Order decision has already been recorded",

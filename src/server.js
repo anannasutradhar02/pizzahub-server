@@ -17,17 +17,23 @@ import vendorRoutes from "./routes/vendor.routes.js";
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+const normalizeOrigin = (url) => url.trim().replace(/\/+$/, "");
+
 const allowedOrigins = new Set(
   [
     process.env.CLIENT_URL,
+    "https://pizzahub-client-seven-coral.vercel.app",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
-  ].filter(Boolean)
+  ]
+    .filter(Boolean)
+    .map(normalizeOrigin)
 );
 
 const corsOptions = {
   origin(origin, callback) {
-    if (!origin || allowedOrigins.has(origin)) {
+    const normalizedOrigin = origin ? normalizeOrigin(origin) : "";
+    if (!normalizedOrigin || allowedOrigins.has(normalizedOrigin)) {
       return callback(null, true);
     }
     return callback(new Error(`CORS blocked for origin: ${origin}`));
