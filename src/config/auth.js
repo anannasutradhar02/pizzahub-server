@@ -8,6 +8,13 @@ export function getAuth() {
   if (authInstance) return authInstance;
 
   const db = getDB();
+  const isProd = process.env.NODE_ENV === "production";
+
+  const trustedOrigins = [
+    process.env.CLIENT_URL,
+    "https://pizzahub-client-xzfz.vercel.app",
+    "http://localhost:3000",
+  ].filter(Boolean);
 
   authInstance = betterAuth({
     database: mongodbAdapter(db),
@@ -42,7 +49,15 @@ export function getAuth() {
         },
       },
     },
-    trustedOrigins: [process.env.CLIENT_URL || "http://localhost:3000"],
+    trustedOrigins,
+    advanced: {
+      defaultCookieAttributes: {
+        sameSite: isProd ? "none" : "lax",
+        secure: isProd,
+        httpOnly: true,
+        path: "/",
+      },
+    },
   });
 
   return authInstance;

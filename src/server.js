@@ -17,12 +17,14 @@ import vendorRoutes from "./routes/vendor.routes.js";
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+app.set("trust proxy", 1);
+
 const normalizeOrigin = (url) => url.trim().replace(/\/+$/, "");
 
 const allowedOrigins = new Set(
   [
     process.env.CLIENT_URL,
-    "https://pizzahub-client-seven-coral.vercel.app",
+    "https://pizzahub-client-xzfz.vercel.app",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
   ]
