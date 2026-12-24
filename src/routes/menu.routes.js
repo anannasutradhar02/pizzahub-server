@@ -96,18 +96,28 @@ router.get("/", async (req, res, next) => {
       filter.category = String(req.query.category).trim().toLowerCase();
     }
     if (req.query.location) {
-      filter.location = { $regex: String(req.query.location).trim(), $options: "i" };
+      filter.location = { $regex: String(req.query.location).trim(),$options: "i" };
     }
-    if (req.query.search) {
-      filter.$text = { $search: String(req.query.search).trim() };
+    if (req.query.search && String(req.query.search).trim()) {
+      const escaped = String(req.query.search)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
+      filter.$or = [
+        { itemName: regex },
+        { name: regex },
+        { description: regex },
+        { category: regex },
+      ];
     }
 
+    const sortKey = String(req.query.sort || "").toLowerCase();
     const sortMap = {
-      price_asc: { price: 1 },
-      price_desc: { price: -1 },
+      price_asc: { price: 1, _id: 1 },
+      price_desc: { price: -1, _id: 1 },
       newest: { createdAt: -1 },
     };
-    const sort = sortMap[req.query.sort] || {
+    const sort = sortMap[sortKey] || {
       isFeatured: -1,
       isVendorPremium: -1,
       createdAt: -1,
