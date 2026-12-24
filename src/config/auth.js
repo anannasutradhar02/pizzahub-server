@@ -57,6 +57,7 @@ export function getAuth() {
     },
     trustedOrigins,
     advanced: {
+      useSecureCookies: isProd,
       defaultCookieAttributes: {
         sameSite: isProd ? "none" : "lax",
         secure: isProd,
